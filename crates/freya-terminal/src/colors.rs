@@ -27,29 +27,55 @@ const ANSI_COLORS: [(u8, u8, u8); 16] = [
 /// 6x6x6 RGB cube levels for 256-color palette
 const RGB_LEVELS: [u8; 6] = [0u8, 95u8, 135u8, 175u8, 215u8, 255u8];
 
+/// Colors that replace the built-in ones, see [`Terminal::palette`](crate::element::Terminal::palette).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// The 16 ANSI colors in order: black, red, green, yellow, blue, magenta, cyan, white, then the
+    /// bright variants of the same eight. Also used for 256-color indices 0-15.
+    pub ansi: [Color; 16],
+    /// Cursor block.
+    pub cursor: Color,
+    /// Glyph under the cursor.
+    pub cursor_text: Color,
+}
+
 /// Map a rio-vt `AnsiColor` to a Freya `Color`. `default_fg` / `default_bg`
 /// resolve `NamedColor::Foreground` / `Background` to the configured colors.
 pub fn map_ansi_color(c: AnsiColor, default_fg: Color, default_bg: Color) -> Color {
+    map_ansi_color_with(c, default_fg, default_bg, None)
+}
+
+/// Like [`map_ansi_color`], taking the ANSI and cursor colors from `palette` when there is one.
+pub(crate) fn map_ansi_color_with(
+    c: AnsiColor,
+    default_fg: Color,
+    default_bg: Color,
+    palette: Option<&Palette>,
+) -> Color {
     match c {
-        AnsiColor::Named(name) => named_color(name, default_fg, default_bg),
+        AnsiColor::Named(name) => named_color(name, default_fg, default_bg, palette),
         AnsiColor::Spec(rgb) => Color::from_rgb(rgb.r, rgb.g, rgb.b),
-        AnsiColor::Indexed(idx) => indexed_color(idx, default_fg),
+        AnsiColor::Indexed(idx) => indexed_color(idx, default_fg, palette),
     }
 }
 
-fn named_color(name: NamedColor, default_fg: Color, default_bg: Color) -> Color {
+fn named_color(
+    name: NamedColor,
+    default_fg: Color,
+    default_bg: Color,
+    palette: Option<&Palette>,
+) -> Color {
     match name {
         NamedColor::Foreground | NamedColor::LightForeground | NamedColor::DimForeground => {
             default_fg
         }
         NamedColor::Background => default_bg,
-        NamedColor::Cursor => default_fg,
+        NamedColor::Cursor => palette.map_or(default_fg, |palette| palette.cursor),
         other => {
             // NamedColor::Black..LightWhite are 0..=15.
             let idx = other as u32;
             if idx < 16 {
-                let (r, g, b) = ANSI_COLORS[idx as usize];
-                Color::from_rgb(r, g, b)
+                ansi_color(idx as usize, palette)
             } else {
                 default_fg
             }
@@ -57,13 +83,22 @@ fn named_color(name: NamedColor, default_fg: Color, default_bg: Color) -> Color 
     }
 }
 
-fn indexed_color(idx: u8, default: Color) -> Color {
+fn ansi_color(i: usize, palette: Option<&Palette>) -> Color {
+    match palette {
+        Some(palette) => palette.ansi[i],
+        None => {
+            let (r, g, b) = ANSI_COLORS[i];
+            Color::from_rgb(r, g, b)
+        }
+    }
+}
+
+fn indexed_color(idx: u8, default: Color, palette: Option<&Palette>) -> Color {
     let i = idx as usize;
 
     // ANSI 16 colors
     if i < 16 {
-        let (r, g, b) = ANSI_COLORS[i];
-        return Color::from_rgb(r, g, b);
+        return ansi_color(i, palette);
     }
 
     // 6x6x6 RGB cube (216 colors, indices 16-231)
@@ -82,4 +117,82 @@ fn indexed_color(idx: u8, default: Color) -> Color {
     }
 
     default
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::colors::*;
+
+    const FG: Color = Color::from_rgb(1, 2, 3);
+    const BG: Color = Color::from_rgb(4, 5, 6);
+
+    const NAMED: [NamedColor; 16] = [
+        NamedColor::Black,
+        NamedColor::Red,
+        NamedColor::Green,
+        NamedColor::Yellow,
+        NamedColor::Blue,
+        NamedColor::Magenta,
+        NamedColor::Cyan,
+        NamedColor::White,
+        NamedColor::LightBlack,
+        NamedColor::LightRed,
+        NamedColor::LightGreen,
+        NamedColor::LightYellow,
+        NamedColor::LightBlue,
+        NamedColor::LightMagenta,
+        NamedColor::LightCyan,
+        NamedColor::LightWhite,
+    ];
+
+    fn palette() -> Palette {
+        Palette {
+            ansi: std::array::from_fn(|i| Color::from_rgb(i as u8, 100, 200)),
+            cursor: Color::from_rgb(9, 9, 9),
+            cursor_text: Color::from_rgb(8, 8, 8),
+        }
+    }
+
+    #[test]
+    fn without_palette_uses_the_built_in_colors() {
+        for (i, name) in NAMED.into_iter().enumerate() {
+            let (r, g, b) = ANSI_COLORS[i];
+            let expected = Color::from_rgb(r, g, b);
+            assert_eq!(map_ansi_color(AnsiColor::Named(name), FG, BG), expected);
+            assert_eq!(
+                map_ansi_color(AnsiColor::Indexed(i as u8), FG, BG),
+                expected
+            );
+            assert_eq!(
+                map_ansi_color_with(AnsiColor::Named(name), FG, BG, None),
+                expected
+            );
+        }
+        assert_eq!(
+            map_ansi_color(AnsiColor::Named(NamedColor::Cursor), FG, BG),
+            FG
+        );
+        // 6x6x6 cube: index 100 is 16 + 36 * 2 + 6 * 2 + 0.
+        assert_eq!(
+            map_ansi_color(AnsiColor::Indexed(100), FG, BG),
+            Color::from_rgb(RGB_LEVELS[2], RGB_LEVELS[2], RGB_LEVELS[0])
+        );
+    }
+
+    #[test]
+    fn palette_replaces_named_cursor_and_indexed() {
+        let p = palette();
+        let map = |c| map_ansi_color_with(c, FG, BG, Some(&p));
+        for (i, name) in NAMED.into_iter().enumerate() {
+            assert_eq!(map(AnsiColor::Named(name)), p.ansi[i]);
+            assert_eq!(map(AnsiColor::Indexed(i as u8)), p.ansi[i]);
+        }
+        assert_eq!(map(AnsiColor::Named(NamedColor::Cursor)), p.cursor);
+        assert_eq!(map(AnsiColor::Named(NamedColor::Foreground)), FG);
+        assert_eq!(map(AnsiColor::Named(NamedColor::Background)), BG);
+        assert_eq!(
+            map(AnsiColor::Indexed(16)),
+            map_ansi_color(AnsiColor::Indexed(16), FG, BG)
+        );
+    }
 }
